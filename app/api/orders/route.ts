@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { orderSchema } from "@/validators/order.validator";
+import { sendOrderEmail } from "@/services/email.service";
 
 const headers = {
   "Content-Type": "application/json; charset=utf-8",
@@ -36,11 +37,30 @@ export async function POST(request: Request) {
     );
   }
 
-  return NextResponse.json(
-    {
-      success: true,
-      message: "Podatki so veljavni. Povpraševanje še ni bilo poslano.",
-    },
-    { status: 200, headers },
-  );
+  try {
+    await sendOrderEmail(result.data);
+
+    return NextResponse.json(
+      {
+        success: true,
+        message:
+          "Vaše povpraševanje je bilo uspešno oddano. V kratkem vas bomo kontaktirali glede potrditve naročila.",
+      },
+      { status: 200, headers },
+    );
+  } catch (error) {
+    console.error(
+      "Order email failed:",
+      error instanceof Error ? error.message : "Unknown error",
+    );
+
+    return NextResponse.json(
+      {
+        success: false,
+        message:
+          "Povpraševanja trenutno ni bilo mogoče poslati. Prosimo, poskusite znova pozneje.",
+      },
+      { status: 500, headers },
+    );
+  }
 }
