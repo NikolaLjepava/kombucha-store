@@ -43,8 +43,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         success: true,
-        message:
-          "Vaše povpraševanje je bilo uspešno oddano. V kratkem vas bomo kontaktirali glede potrditve naročila.",
+        message: "V kratkem vas bomo kontaktirali glede potrditve naročila.",
       },
       { status: 200, headers },
     );
