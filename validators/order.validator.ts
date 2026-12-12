@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { flavors } from "@/data/flavors";
+import {
+  MIN_ORDER_QUANTITY,
+  MAX_ORDER_QUANTITY,
+} from "@/constants/order.constants";
 
 export const orderSchema = z.strictObject({
   flavorId: z
@@ -29,8 +33,14 @@ export const orderSchema = z.strictObject({
   quantity: z
     .number()
     .int("Količina mora biti celo število.")
-    .min(1, "Količina mora biti najmanj 1 liter.")
-    .max(50, "Količina je previsoka."),
+    .min(
+      MIN_ORDER_QUANTITY,
+      `Najmanjša količina naročila je ${MIN_ORDER_QUANTITY} L.`,
+    )
+    .max(
+      MAX_ORDER_QUANTITY,
+      `Največja količina naročila je ${MAX_ORDER_QUANTITY} L.`,
+    ),
 
   notes: z.string().trim().max(1000, "Opombe so predolge.").default(""),
 });

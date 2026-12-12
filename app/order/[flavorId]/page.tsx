@@ -53,15 +53,7 @@ async function OrderContent({ params }: OrderPageProps) {
         <p className="text-gray-700">{flavor.description}</p>
       </section>
 
-      <section>
-        <h2 className="mb-3 text-2xl font-semibold">Oddajte povpraševanje</h2>
-
-        <p className="text-gray-600">
-          Izpolnite obrazec in kontaktirali vas bomo glede vašega naročila.
-        </p>
-
-        <OrderForm key={flavor.id} flavorId={flavor.id} />
-      </section>
+      <OrderForm key={flavor.id} flavorId={flavor.id} />
     </>
   );
 }
@@ -72,9 +64,7 @@ function OrderPageSkeleton() {
       <span className="sr-only">Nalaganje vsebine ...</span>
 
       <div className="h-36 rounded-2xl bg-gray-100" />
-
       <div className="h-8 w-64 rounded bg-gray-100" />
-
       <div className="h-4 w-full rounded bg-gray-100" />
 
       <div className="space-y-4">
