@@ -68,6 +68,31 @@ describe("sendOrderEmail", () => {
     process.env = originalEnv;
   });
 
+  describe("idempotent email delivery", () => {
+    const key = "550e8400-e29b-41d4-a716-446655440000";
+
+    it("should forward the idempotency key to Resend", async () => {
+      await sendOrderEmail(validOrder, key);
+
+      expect(mockSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: "owner@example.com",
+          replyTo: validOrder.email,
+        }),
+        {
+          idempotencyKey: `kombucha-order/${key}`,
+        },
+      );
+    });
+
+    it("should reuse the same provider key on retry", async () => {
+      await sendOrderEmail(validOrder, key);
+      await sendOrderEmail(validOrder, key);
+
+      expect(mockSend.mock.calls[0][1]).toEqual(mockSend.mock.calls[1][1]);
+    });
+  });
+
   describe("successful email delivery", () => {
     it("should initialize Resend with the configured API key", async () => {
       await sendOrderEmail(validOrder);

@@ -11,6 +11,7 @@ import {
   MIN_ORDER_QUANTITY,
   MAX_ORDER_QUANTITY,
 } from "@/constants/order.constants";
+import { MAX_REQUEST_BODY_SIZE } from "@/constants/security.constants";
 
 const mockSendOrderEmail =
   jest.fn<typeof import("@/services/email.service").sendOrderEmail>();
@@ -18,6 +19,20 @@ const mockSendOrderEmail =
 jest.doMock("@/services/email.service", () => ({
   __esModule: true,
   sendOrderEmail: mockSendOrderEmail,
+}));
+
+const TEST_IDEMPOTENCY_KEY = "550e8400-e29b-41d4-a716-446655440000";
+
+const mockCheckRateLimit =
+  jest.fn<typeof import("@/security/rate-limiter").checkRateLimit>();
+
+const mockCheckGlobalRateLimit =
+  jest.fn<typeof import("@/security/rate-limiter").checkGlobalRateLimit>();
+
+jest.doMock("@/security/rate-limiter", () => ({
+  __esModule: true,
+  checkRateLimit: mockCheckRateLimit,
+  checkGlobalRateLimit: mockCheckGlobalRateLimit,
 }));
 
 describe("POST /api/orders", () => {
@@ -32,12 +47,21 @@ describe("POST /api/orders", () => {
     notes: "Dostava v petek.",
   };
 
-  function createRequest(body: unknown): Request {
+  function createRequest(
+    body: unknown,
+    idempotencyKey: string | null = TEST_IDEMPOTENCY_KEY,
+  ): Request {
+    const headers = new Headers({
+      "Content-Type": "application/json",
+    });
+
+    if (idempotencyKey !== null) {
+      headers.set("Idempotency-Key", idempotencyKey);
+    }
+
     return new Request("http://localhost:3000/api/orders", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify(body),
     });
   }
@@ -47,12 +71,187 @@ describe("POST /api/orders", () => {
 
     mockSendOrderEmail.mockReset();
     mockSendOrderEmail.mockResolvedValue(undefined);
+    mockCheckRateLimit.mockReset();
 
+    mockCheckRateLimit.mockResolvedValue({
+      allowed: true,
+      limit: 5,
+      remaining: 4,
+      reset: Date.now() + 60_000,
+    });
+    mockCheckGlobalRateLimit.mockReset();
+    mockCheckGlobalRateLimit.mockResolvedValue({
+      allowed: true,
+      limit: 30,
+      remaining: 29,
+      reset: Date.now() + 3_600_000,
+    });
     ({ POST } = await import("@/app/api/orders/route"));
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  describe("rate limiting", () => {
+    it("should check the rate limit before processing an order", async () => {
+      await POST(createRequest(validOrder));
+
+      expect(mockCheckRateLimit).toHaveBeenCalledTimes(1);
+    });
+
+    it("should return 429 when the rate limit is exceeded", async () => {
+      mockCheckRateLimit.mockResolvedValue({
+        allowed: false,
+        limit: 5,
+        remaining: 0,
+        reset: Date.now() + 60_000,
+      });
+
+      const response = await POST(createRequest(validOrder));
+
+      const body = await response.json();
+
+      expect(response.status).toBe(429);
+      expect(body.success).toBe(false);
+
+      expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should return 503 when rate limiting is unavailable", async () => {
+      jest.spyOn(console, "error").mockImplementation(() => {});
+
+      mockCheckRateLimit.mockRejectedValue(new Error("Redis unavailable"));
+
+      const response = await POST(createRequest(validOrder));
+
+      expect(response.status).toBe(503);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("global rate limiting", () => {
+    it("should check the global limit before sending an email", async () => {
+      mockSendOrderEmail.mockImplementation(async () => {
+        expect(mockCheckRateLimit).toHaveBeenCalledTimes(1);
+        expect(mockCheckGlobalRateLimit).toHaveBeenCalledTimes(1);
+      });
+      const response = await POST(createRequest(validOrder));
+      expect(response.status).toBe(200);
+      expect(mockSendOrderEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it("should return 429 when the global limit is exceeded", async () => {
+      mockCheckGlobalRateLimit.mockResolvedValue({
+        allowed: false,
+        limit: 30,
+        remaining: 0,
+        reset: Date.now() + 3_600_000,
+      });
+      const response = await POST(createRequest(validOrder));
+      expect(response.status).toBe(429);
+      expect((await response.json()).success).toBe(false);
+      expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should return 503 when the global limiter is unavailable", async () => {
+      jest.spyOn(console, "error").mockImplementation(() => {});
+      mockCheckGlobalRateLimit.mockRejectedValue(
+        new Error("Redis unavailable"),
+      );
+      const response = await POST(createRequest(validOrder));
+      expect(response.status).toBe(503);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should skip the global limiter when the client limit is exceeded", async () => {
+      mockCheckRateLimit.mockResolvedValue({
+        allowed: false,
+        limit: 5,
+        remaining: 0,
+        reset: Date.now() + 60_000,
+      });
+      expect((await POST(createRequest(validOrder))).status).toBe(429);
+      expect(mockCheckGlobalRateLimit).not.toHaveBeenCalled();
+    });
+
+    it("should skip the global limiter for invalid orders", async () => {
+      expect(
+        (await POST(createRequest({ ...validOrder, quantity: 0 }))).status,
+      ).toBe(400);
+      expect(mockCheckGlobalRateLimit).not.toHaveBeenCalled();
+    });
+
+    it("should skip the global limiter for honeypot submissions", async () => {
+      expect(
+        (await POST(createRequest({ ...validOrder, website: "spam" }))).status,
+      ).toBe(200);
+      expect(mockCheckGlobalRateLimit).not.toHaveBeenCalled();
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should skip the global limiter for missing idempotency keys", async () => {
+      expect((await POST(createRequest(validOrder, null))).status).toBe(400);
+      expect(mockCheckGlobalRateLimit).not.toHaveBeenCalled();
+    });
+
+    it("should skip the global limiter for malformed JSON", async () => {
+      const request = new Request("http://localhost:3000/api/orders", {
+        method: "POST",
+        body: "{invalid-json",
+      });
+      expect((await POST(request)).status).toBe(400);
+      expect(mockCheckGlobalRateLimit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("idempotency protection", () => {
+    it("should reject a missing idempotency key", async () => {
+      const response = await POST(createRequest(validOrder, null));
+
+      expect(response.status).toBe(400);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should reject an invalid idempotency key", async () => {
+      const response = await POST(createRequest(validOrder, "invalid-key"));
+
+      expect(response.status).toBe(400);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should forward a valid idempotency key", async () => {
+      const response = await POST(createRequest(validOrder));
+
+      expect(response.status).toBe(200);
+
+      expect(mockSendOrderEmail).toHaveBeenCalledWith(
+        validOrder,
+        TEST_IDEMPOTENCY_KEY,
+      );
+    });
+
+    it("should forward the same key when an order is retried", async () => {
+      await POST(createRequest(validOrder));
+      await POST(createRequest(validOrder));
+
+      expect(mockSendOrderEmail).toHaveBeenCalledTimes(2);
+
+      expect(mockSendOrderEmail).toHaveBeenNthCalledWith(
+        1,
+        validOrder,
+        TEST_IDEMPOTENCY_KEY,
+      );
+
+      expect(mockSendOrderEmail).toHaveBeenNthCalledWith(
+        2,
+        validOrder,
+        TEST_IDEMPOTENCY_KEY,
+      );
+    });
   });
 
   describe("successful requests", () => {
@@ -71,7 +270,10 @@ describe("POST /api/orders", () => {
       await POST(createRequest(validOrder));
 
       expect(mockSendOrderEmail).toHaveBeenCalledTimes(1);
-      expect(mockSendOrderEmail).toHaveBeenCalledWith(validOrder);
+      expect(mockSendOrderEmail).toHaveBeenCalledWith(
+        validOrder,
+        TEST_IDEMPOTENCY_KEY,
+      );
     });
 
     it("should pass normalized data to the email service", async () => {
@@ -86,7 +288,10 @@ describe("POST /api/orders", () => {
 
       expect(response.status).toBe(200);
 
-      expect(mockSendOrderEmail).toHaveBeenCalledWith(validOrder);
+      expect(mockSendOrderEmail).toHaveBeenCalledWith(
+        validOrder,
+        TEST_IDEMPOTENCY_KEY,
+      );
     });
 
     it("should apply defaults to missing optional fields", async () => {
@@ -101,11 +306,14 @@ describe("POST /api/orders", () => {
 
       expect(response.status).toBe(200);
 
-      expect(mockSendOrderEmail).toHaveBeenCalledWith({
-        ...validOrder,
-        companyName: "",
-        notes: "",
-      });
+      expect(mockSendOrderEmail).toHaveBeenCalledWith(
+        {
+          ...validOrder,
+          companyName: "",
+          notes: "",
+        },
+        TEST_IDEMPOTENCY_KEY,
+      );
     });
 
     it.each([MIN_ORDER_QUANTITY, MAX_ORDER_QUANTITY])(
@@ -120,10 +328,13 @@ describe("POST /api/orders", () => {
 
         expect(response.status).toBe(200);
 
-        expect(mockSendOrderEmail).toHaveBeenCalledWith({
-          ...validOrder,
-          quantity,
-        });
+        expect(mockSendOrderEmail).toHaveBeenCalledWith(
+          {
+            ...validOrder,
+            quantity,
+          },
+          TEST_IDEMPOTENCY_KEY,
+        );
       },
     );
 
@@ -358,6 +569,167 @@ describe("POST /api/orders", () => {
 
       expect(response.status).toBe(500);
       expect(body.success).toBe(false);
+    });
+  });
+  describe("request size protection", () => {
+    it("should return 413 for an oversized request body", async () => {
+      const response = await POST(
+        createRequest({
+          ...validOrder,
+          notes: "a".repeat(MAX_REQUEST_BODY_SIZE),
+        }),
+      );
+
+      const body = await response.json();
+
+      expect(response.status).toBe(413);
+      expect(body.success).toBe(false);
+      expect(body.message).toBe("Zahtevek je prevelik.");
+
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should reject an oversized Content-Length header", async () => {
+      const request = new Request("http://localhost:3000/api/orders", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(MAX_REQUEST_BODY_SIZE + 1),
+        },
+        body: JSON.stringify(validOrder),
+      });
+
+      const response = await POST(request);
+
+      expect(response.status).toBe(413);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should reject an oversized body with an understated Content-Length", async () => {
+      const request = new Request("http://localhost:3000/api/orders", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": "10",
+        },
+        body: JSON.stringify({
+          ...validOrder,
+          notes: "a".repeat(MAX_REQUEST_BODY_SIZE),
+        }),
+      });
+
+      const response = await POST(request);
+
+      expect(response.status).toBe(413);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("honeypot protection", () => {
+    it("should accept an empty honeypot field", async () => {
+      const response = await POST(
+        createRequest({
+          ...validOrder,
+          website: "",
+        }),
+      );
+
+      expect(response.status).toBe(200);
+
+      expect(mockSendOrderEmail).toHaveBeenCalledTimes(1);
+
+      expect(mockSendOrderEmail).toHaveBeenCalledWith(
+        validOrder,
+        TEST_IDEMPOTENCY_KEY,
+      );
+    });
+
+    it.each(["https://example.com", " ", 123, null, {}, []])(
+      "should silently discard a triggered honeypot: %p",
+      async (website) => {
+        const response = await POST(
+          createRequest({
+            ...validOrder,
+            website,
+          }),
+        );
+
+        const body = await response.json();
+
+        expect(response.status).toBe(200);
+        expect(body.success).toBe(true);
+
+        expect(mockSendOrderEmail).not.toHaveBeenCalled();
+      },
+    );
+
+    it("should still validate orders with an empty honeypot", async () => {
+      const response = await POST(
+        createRequest({
+          ...validOrder,
+          quantity: 0,
+          website: "",
+        }),
+      );
+
+      expect(response.status).toBe(400);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should still reject unexpected properties", async () => {
+      const response = await POST(
+        createRequest({
+          ...validOrder,
+          website: "",
+          unexpectedField: "unexpected",
+        }),
+      );
+
+      expect(response.status).toBe(400);
+      expect(mockSendOrderEmail).not.toHaveBeenCalled();
+    });
+
+    it("should return the same response for accepted orders and detected spam", async () => {
+      const acceptedResponse = await POST(createRequest(validOrder));
+
+      const spamResponse = await POST(
+        createRequest({
+          ...validOrder,
+          website: "spam",
+        }),
+      );
+
+      expect(spamResponse.status).toBe(acceptedResponse.status);
+
+      expect(await spamResponse.json()).toEqual(await acceptedResponse.json());
+
+      expect(mockSendOrderEmail).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("safe error logging", () => {
+    it("should not log sensitive provider error details", async () => {
+      const consoleSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      mockSendOrderEmail.mockRejectedValue(
+        new Error("Sensitive provider details: re_test_secret"),
+      );
+
+      const response = await POST(createRequest(validOrder));
+
+      expect(response.status).toBe(500);
+
+      expect(consoleSpy).toHaveBeenCalledTimes(1);
+
+      expect(consoleSpy).toHaveBeenCalledWith(
+        "[orders] Email delivery failed.",
+      );
+
+      expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain(
+        "re_test_secret",
+      );
     });
   });
 });

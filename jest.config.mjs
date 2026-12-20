@@ -11,6 +11,7 @@ const config = {
     "validators/**/*.ts",
     "services/**/*.ts",
     "app/api/**/*.ts",
+    "security/**/*.ts",
   ],
   moduleNameMapper: {
     "^@/(.*)$": "<rootDir>/$1",
