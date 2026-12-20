@@ -12,6 +12,7 @@ import {
   MIN_ORDER_QUANTITY,
   MAX_ORDER_QUANTITY,
 } from "@/constants/order.constants";
+import { IDEMPOTENCY_HEADER } from "@/constants/security.constants";
 import OrderConfirmation from "@/components/OrderConfirmation";
 
 interface OrderFormProps {
@@ -28,7 +29,13 @@ export default function OrderForm({ flavorId }: OrderFormProps) {
   const [errors, setErrors] = useState<OrderValidationError[]>([]);
 
   const submissionLock = useRef(false);
+
   const activeRequest = useRef<AbortController | null>(null);
+
+  const submissionIdentity = useRef<{
+    payload: string;
+    key: string;
+  } | null>(null);
 
   const isSubmitting = status === "submitting";
 
@@ -36,8 +43,8 @@ export default function OrderForm({ flavorId }: OrderFormProps) {
     return () => {
       activeRequest.current?.abort();
       activeRequest.current = null;
-
       submissionLock.current = false;
+      submissionIdentity.current = null;
 
       setStatus("idle");
       setMessage("");
@@ -68,17 +75,35 @@ export default function OrderForm({ flavorId }: OrderFormProps) {
       notes: String(formData.get("notes")).trim(),
     };
 
+    const payload = {
+      ...order,
+      website: String(formData.get("website") ?? ""),
+    };
+
     setStatus("submitting");
     setMessage("");
     setErrors([]);
 
     try {
+      const serializedPayload = JSON.stringify(payload);
+
+      if (
+        !submissionIdentity.current ||
+        submissionIdentity.current.payload !== serializedPayload
+      ) {
+        submissionIdentity.current = {
+          payload: serializedPayload,
+          key: crypto.randomUUID(),
+        };
+      }
+
       const response = await fetch("/api/orders", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          [IDEMPOTENCY_HEADER]: submissionIdentity.current.key,
         },
-        body: JSON.stringify(order),
+        body: serializedPayload,
         signal: controller.signal,
       });
 
@@ -137,6 +162,18 @@ export default function OrderForm({ flavorId }: OrderFormProps) {
 
       <form onSubmit={handleSubmit} className="mt-8 space-y-6">
         <fieldset disabled={isSubmitting} className="space-y-6">
+          <div className="hidden" aria-hidden="true">
+            <label htmlFor="website">Spletna stran</label>
+
+            <input
+              id="website"
+              name="website"
+              type="text"
+              tabIndex={-1}
+              autoComplete="off"
+            />
+          </div>
+
           <div>
             <label htmlFor="customerName" className="mb-2 block font-medium">
               Ime in priimek *

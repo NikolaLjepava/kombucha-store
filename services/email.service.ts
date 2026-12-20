@@ -2,7 +2,10 @@ import { Resend } from "resend";
 import { flavors } from "@/data/flavors";
 import type { OrderRequest } from "@/types/order";
 
-export async function sendOrderEmail(order: OrderRequest): Promise<void> {
+export async function sendOrderEmail(
+  order: OrderRequest,
+  idempotencyKey?: string,
+): Promise<void> {
   const apiKey = process.env.RESEND_API_KEY;
   const from = process.env.ORDER_EMAIL_FROM;
   const to = process.env.ORDER_EMAIL_TO;
@@ -19,7 +22,7 @@ export async function sendOrderEmail(order: OrderRequest): Promise<void> {
     throw new Error("Invalid flavor ID.");
   }
 
-  const { error } = await resend.emails.send({
+  const email = {
     from,
     to,
     replyTo: order.email,
@@ -41,7 +44,13 @@ export async function sendOrderEmail(order: OrderRequest): Promise<void> {
       "",
       "Za potrditev naročila odgovorite na to sporočilo.",
     ].join("\n"),
-  });
+  };
+
+  const { error } = idempotencyKey
+    ? await resend.emails.send(email, {
+        idempotencyKey: `kombucha-order/${idempotencyKey}`,
+      })
+    : await resend.emails.send(email);
 
   if (error) {
     throw new Error(`Email delivery failed: ${error.name}`);
